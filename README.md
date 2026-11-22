@@ -163,6 +163,69 @@ docker compose up --build
 
 ## Deploy to AWS Lightsail
 
+### 0. Prerequisites: AWS account and CLI
+
+If you'll create the server through the Lightsail console, you only need **A**. The AWS CLI commands in step 1 also need **B–D**.
+
+**A. Create and secure an AWS account**
+
+1. Sign up at [aws.amazon.com](https://aws.amazon.com/). You'll need a payment card and phone verification.
+2. Turn on **MFA for the root user** (account menu → Security credentials). Don't use the root user for day-to-day work.
+3. Create a **budget alert** (Billing and Cost Management → Budgets), for example at $10/month, so a forgotten instance or snapshot doesn't surprise you.
+
+**B. Install the AWS CLI v2**
+
+```bash
+brew install awscli          # macOS. Other platforms: see the AWS CLI install guide.
+aws --version                # aws-cli/2.x
+```
+
+**C. Create a non-root identity for the CLI**
+
+Pick one option.
+
+- **Option 1: IAM Identity Center (recommended).** No long-lived keys are stored on your machine.
+  1. IAM Identity Center → Enable. Create a user, and a permission set that uses the Lightsail policy below.
+  2. Assign the user and permission set to your account.
+  3. On your laptop:
+     ```bash
+     aws configure sso            # follow the prompts: SSO start URL, region us-east-1, choose the account/role
+     aws sso login --profile <profile-name>
+     export AWS_PROFILE=<profile-name>
+     ```
+- **Option 2: IAM user with access keys (simpler).**
+  1. IAM → Users → Create user (no console access needed), and attach the Lightsail policy below.
+  2. Open the user → Security credentials → Create access key → use case **Command Line Interface**.
+  3. On your laptop:
+     ```bash
+     aws configure
+     # AWS Access Key ID:     <key id>
+     # AWS Secret Access Key: <secret>
+     # Default region name:   us-east-1
+     # Default output format: json
+     ```
+
+  The keys are saved in `~/.aws/credentials`. Never commit them or paste them into code, rotate them now and then, and delete them when you're done.
+
+**Lightsail-only policy.** AWS has no managed policy that covers just Lightsail, so create this one (IAM → Policies → Create policy → JSON) rather than granting full admin:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Effect": "Allow", "Action": "lightsail:*", "Resource": "*" }
+  ]
+}
+```
+
+**D. Verify**
+
+```bash
+aws sts get-caller-identity          # prints your account ID and the identity's ARN
+aws configure get region             # us-east-1 (or pass --region on each command)
+aws lightsail get-regions --query 'regions[].name' --output text   # confirms Lightsail access
+```
+
 ### 1. Create the server
 
 In the console: Lightsail → Create instance → Linux/Unix → OS Only → **Ubuntu 24.04 LTS**, **1 GB** plan ($7/month, dual-stack). Then:
@@ -310,6 +373,20 @@ aws lightsail delete-instance --instance-name my-ai-app
 aws lightsail release-static-ip --static-ip-name my-ai-app-ip
 aws lightsail delete-key-pair --key-pair-name my-ai-app-key
 ```
+
+## TODO: GitHub and deployment best practices
+
+Right now the server clones this repo and builds the images itself, and deploys are manual. These steps move to the usual GitHub-based workflow, roughly in priority order.
+
+- [ ] **Move hostnames out of the `Caddyfile`.** Use Caddy environment placeholders (`{$APP_HOST}`, `{$API_HOST}`) set in `.env`, and pass them to the `caddy` service with `env_file: .env`. One repo then works for any server, and forking is no longer needed.
+- [ ] **Enable Dependabot.** Turn on version updates for `pip` (`requirements.txt`) and `docker` (base images), plus Dependabot security alerts.
+- [ ] **Enable secret-scanning push protection.** Repo Settings → Code security. It blocks pushes that contain API keys.
+- [ ] **Build images in GitHub Actions and push them to a registry.** Build on each push to `main` and push to GHCR (`ghcr.io/<owner>/basic-ai-app`), tagged with the commit SHA and `latest`. In `compose.prod.yaml`, replace `build: .` with `image:`. The server then only pulls images, so builds no longer need swap, and rolling back means deploying an earlier SHA tag.
+- [ ] **Deploy automatically from GitHub Actions.** After the build, SSH in to the server and run `docker compose pull && docker compose up -d`. Store the SSH key, host and user as GitHub Secrets. If the workflow ever needs AWS access, use OIDC rather than long-lived access keys.
+- [ ] **Add CI checks.** Run lint (for example `ruff`) and tests on every push and pull request, and deploy only when they pass.
+- [ ] **Protect the `main` branch.** Require pull requests and passing CI checks before merging.
+- [ ] **Pin dependency versions.** Use a lock file or pinned `requirements.txt`, and pin image tags (for example `caddy:2.x.y`) so builds are reproducible. Dependabot keeps the pins up to date.
+- [ ] **If the repo becomes private:** the server only needs to pull from GHCR (with a read-only token), or uses a read-only deploy key if it still clones the repo.
 
 ## License
 
