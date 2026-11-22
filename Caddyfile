@@ -1,0 +1,7 @@
+app.yourdomain.com {
+    reverse_proxy dashboard:8501
+}
+
+api.yourdomain.com {
+    reverse_proxy api:8000
+}
