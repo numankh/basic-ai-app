@@ -54,6 +54,75 @@ Design notes:
 └── .dockerignore
 ```
 
+## Database
+
+Postgres runs as a **container on the same server** as the app: the `db` service in `compose.yaml` and `compose.prod.yaml`, using the official `postgres:16` image. It is **not** RDS or a Lightsail managed database.
+
+### How it works
+
+- **First start.** The Postgres image reads `POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB` from `.env` and creates the user and database. These variables only apply while the `pgdata` volume is empty, so changing them later does nothing to an existing database.
+- **Schema.** On startup the API runs `CREATE TABLE IF NOT EXISTS`. No migration tool is used.
+
+  ```sql
+  CREATE TABLE questions (
+      id         SERIAL PRIMARY KEY,
+      question   TEXT,
+      answer     TEXT,
+      created_at TIMESTAMPTZ DEFAULT now()
+  );
+  ```
+
+- **Connection.** The API connects with `DATABASE_URL=postgresql://<user>:<password>@db:5432/<db>`. `db` is the Compose service name, resolved on the internal Docker network.
+- **Startup order.** A `pg_isready` healthcheck runs every 5 s. The API waits for it with `depends_on: condition: service_healthy`.
+- **Access.** No ports are published, and port 5432 is closed in the firewall. Only the other containers on the server can reach the database.
+
+### Where the data lives
+
+Data is stored in the Docker volume `pgdata` on the server's disk.
+
+| Action | Data kept? |
+|--------|------------|
+| `docker compose restart` / `up -d --build` / `down` | Yes |
+| Stopping and starting the Lightsail instance | Yes |
+| `docker compose down -v` | **No, the volume is deleted** |
+| Deleting the Lightsail instance | **No, unless you have a snapshot or a dump** |
+
+### Inspect it
+
+```bash
+docker compose exec db psql -U postgres app        # interactive SQL shell (\dt, \q)
+docker compose exec db psql -U postgres app -c "SELECT count(*) FROM questions;"
+```
+
+### Backups
+
+Nothing is backed up automatically. Set up both of these:
+
+1. **Lightsail automatic snapshots:** Instance → Snapshots → enable automatic daily snapshots. This backs up the whole disk, including the database.
+2. **Nightly `pg_dump`:** run `crontab -e` on the server and add
+
+   ```cron
+   0 3 * * * cd ~/basic-ai-app && docker compose -f compose.prod.yaml exec -T db pg_dump -U postgres app | gzip > ~/backups/app-$(date +\%F).sql.gz
+   ```
+
+   Run `mkdir ~/backups` first, and copy the files **off** the server regularly (for example to S3). The restore commands are under [Operations](#operations).
+
+### Moving to a managed database
+
+| | Container on Lightsail (current) | Lightsail managed DB / RDS |
+|---|---|---|
+| Cost | Included in the instance price | About $15/month and up |
+| Backups | Manual (above) | Automatic, with point-in-time restore |
+| If the server dies | Data goes with it | Data is unaffected |
+| Patching and upgrades | You | AWS |
+
+No code changes are needed to switch:
+
+1. Create the managed Postgres database and allow connections from the instance.
+2. `pg_dump` the current data and restore it into the new database with `psql`.
+3. Point `DATABASE_URL` in `.env` at the new endpoint.
+4. Remove the `db` service, its `depends_on` and the `pgdata` volume from `compose.prod.yaml`, then run `docker compose up -d`.
+
 ## Configuration
 
 Copy the template and fill in real values:
