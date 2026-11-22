@@ -1,2 +1,239 @@
 # basic-ai-app
-Build, Dockerize and Deploy a Simple AI App to AWS
+
+A small AI question-answering app you can build, Dockerize and deploy to AWS. Users ask a question in a Streamlit dashboard. A FastAPI service sends it to an LLM (OpenAI) and stores the question and answer in Postgres. The 20 most recent questions are listed under the input box.
+
+## System design
+
+```
+                         AWS Lightsail instance (Ubuntu, Docker Compose)
+                ┌───────────────────────────────────────────────────────────┐
+Browser ─HTTPS─▶│ Caddy :443 ──app.*──▶ dashboard :8501 (Streamlit)         │
+                │   │                        │ HTTP http://api:8000         │
+                │   └────────api.*──▶ api :8000 (FastAPI) ──▶ db :5432      │
+                │                            │                (Postgres 16) │
+                └────────────────────────────┼──────────────────────────────┘
+                                             └──HTTPS──▶ OpenAI API
+```
+
+| Component | File | Role |
+|-----------|------|------|
+| **Caddy** | `Caddyfile` | Reverse proxy and the only service with open ports (80/443). Gets and renews HTTPS certificates automatically. Production only. |
+| **Dashboard** | `dashboard.py` | Streamlit UI. Calls the API at `API_URL` (`http://api:8000` inside Compose). |
+| **API** | `api.py` | FastAPI service. Endpoints: `GET /health`, `POST /ask`, `GET /history`. Interactive docs at `/docs`. |
+| **Database** | (`postgres:16` image) | Stores every question and answer in the `questions` table, which the API creates on startup. Data lives in the `pgdata` volume. |
+| **LLM** | external | OpenAI Chat Completions. The model is set by `OPENAI_MODEL` (default `gpt-4o-mini`). |
+
+Design notes:
+
+- **One image, two services.** The API and the dashboard are built from the same `Dockerfile`. The dashboard overrides the start command.
+- **Services find each other by name.** Inside the Compose network, containers reach each other by service name (`db`, `api`), so `DATABASE_URL` uses host `db`, not `localhost`.
+- **Only Caddy is exposed in production.** The API, dashboard and database have no published ports. The server firewall allows only 22, 80 and 443.
+- **The API starts without an LLM key.** The OpenAI client is created on first use. `/health` and `/history` work without a key, and `/ask` returns a 502 with the error message if the LLM call fails.
+- **Self-healing.** In production every service has `restart: unless-stopped`, so the stack comes back after a crash or a reboot.
+
+### API
+
+| Method | Path | Body | Response |
+|--------|------|------|----------|
+| GET | `/health` | none | `{"status": "ok"}` |
+| POST | `/ask` | `{"question": "..."}` | `{"answer": "..."}` |
+| GET | `/history` | none | `[{"question": "...", "answer": "..."}]` (latest 20) |
+
+### Files
+
+```
+├── api.py              # FastAPI: talks to the LLM and the database
+├── dashboard.py        # Streamlit UI
+├── requirements.txt
+├── Dockerfile          # shared image for api + dashboard
+├── compose.yaml        # local development
+├── compose.prod.yaml   # production server (adds Caddy, restart policies, no exposed ports)
+├── Caddyfile           # HTTPS hostnames → services
+├── .env.example        # config template (copy to .env, never commit .env)
+├── .gitignore
+└── .dockerignore
+```
+
+## Configuration
+
+Copy the template and fill in real values:
+
+```bash
+cp .env.example .env
+```
+
+| Variable | Example | Notes |
+|----------|---------|-------|
+| `OPENAI_API_KEY` | `sk-...` | Required for `/ask`. Set a spending limit in the OpenAI console. |
+| `OPENAI_MODEL` | `gpt-4o-mini` | Any chat model. |
+| `POSTGRES_USER` | `postgres` | |
+| `POSTGRES_PASSWORD` | *(strong random)* | Use `openssl rand -hex 24` in production. |
+| `POSTGRES_DB` | `app` | |
+| `DATABASE_URL` | `postgresql://postgres:<password>@db:5432/app` | Must match the three values above. The host is `db`. |
+| `API_URL` | `http://api:8000` | How the dashboard reaches the API. |
+
+Write values **without quotes** (`KEY=abc`, not `KEY="abc"`).
+
+## Run locally
+
+Requires Docker Desktop (or Docker Engine with Compose v2).
+
+```bash
+cp .env.example .env        # then add your OPENAI_API_KEY
+docker compose up --build
+```
+
+- Dashboard: http://localhost:8501
+- API docs: http://localhost:8000/docs
+- Stop: `Ctrl+C`, then `docker compose down`. Add `-v` to also delete the database.
+
+## Deploy to AWS Lightsail
+
+### 1. Create the server
+
+In the console: Lightsail → Create instance → Linux/Unix → OS Only → **Ubuntu 24.04 LTS**, **1 GB** plan ($7/month, dual-stack). Then:
+
+- Networking → create a **static IP** and attach it to the instance.
+- Firewall: allow **22, 80 and 443** only. Do not open 5432, 8000 or 8501.
+
+Or with the AWS CLI:
+
+```bash
+aws lightsail create-key-pair --key-pair-name my-ai-app-key \
+  --query privateKeyBase64 --output text > my-ai-app-key.pem && chmod 600 my-ai-app-key.pem
+aws lightsail create-instances --instance-names my-ai-app --availability-zone us-east-1a \
+  --blueprint-id ubuntu_24_04 --bundle-id micro_3_0 --key-pair-name my-ai-app-key
+aws lightsail allocate-static-ip --static-ip-name my-ai-app-ip
+aws lightsail attach-static-ip --static-ip-name my-ai-app-ip --instance-name my-ai-app
+aws lightsail put-instance-public-ports --instance-name my-ai-app --port-infos \
+  fromPort=22,toPort=22,protocol=tcp fromPort=80,toPort=80,protocol=tcp fromPort=443,toPort=443,protocol=tcp
+aws lightsail get-static-ip --static-ip-name my-ai-app-ip --query staticIp.ipAddress --output text
+```
+
+#### Choosing a plan
+
+| Plan | Price/mo | RAM | Verdict |
+|------|----------|-----|---------|
+| nano | $5 | 0.5 GB | Too small. The OS plus 4 containers needs about 700 MB. |
+| **micro** | **$7** | **1 GB** | **Recommended, with a 2 GB swap file (step 3).** |
+| small | $12 | 2 GB | Comfortable headroom. No swap needed. |
+
+- Running, the four containers use about 250 MB in total (55–70 MB each). Memory only spikes during `docker compose up --build`, while pip installs packages, and the swap file absorbs that.
+- Skip the cheaper **IPv6-only** plans. GitHub has no IPv6, so `git clone` and `git pull` fail. Docker Hub needs extra setup, and visitors without IPv6 can't open the site.
+- You can't shrink an instance later from a snapshot, because a snapshot can't restore onto a smaller disk (60 GB → 40 GB). To downsize, create a new instance, redeploy, copy the database with `pg_dump` (see [Operations](#operations)), then move the static IP across.
+
+### 2. Choose hostnames
+
+Edit `Caddyfile` so the two hostnames resolve to your static IP:
+
+- **Your own domain:** add A records `app` and `api` pointing at the static IP, then use `app.yourdomain.com` and `api.yourdomain.com`.
+- **No domain:** use [sslip.io](https://sslip.io). For example, IP `1.2.3.4` becomes `app.1-2-3-4.sslip.io` and `api.1-2-3-4.sslip.io`. These resolve automatically, and Caddy can still get real certificates for them.
+
+Commit and push the change.
+
+### 3. Add swap and install Docker on the server
+
+```bash
+ssh -i my-ai-app-key.pem ubuntu@<STATIC_IP>
+
+# 2 GB swap file, persisted across reboots (required on the 1 GB plan)
+sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile
+sudo mkswap /swapfile && sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+free -h                   # Swap line should show 2.0Gi
+
+curl -fsSL https://get.docker.com | sudo sh
+sudo usermod -aG docker ubuntu
+exit                      # log out and back in for the group change to apply
+```
+
+### 4. Deploy
+
+```bash
+# on the server
+git clone https://github.com/numankh/basic-ai-app.git
+cd basic-ai-app
+cp .env.example .env && nano .env     # real API key + strong DB password
+chmod 600 .env
+echo 'export COMPOSE_FILE=compose.prod.yaml' >> ~/.bashrc && source ~/.bashrc
+
+docker compose up -d --build
+docker compose ps                     # all four services should be "Up"
+docker compose logs -f caddy          # watch for the certificate being issued
+```
+
+Open `https://app.<your-host>` and you're done.
+
+### 5. Verify
+
+```bash
+curl https://api.<your-host>/health                     # {"status":"ok"}
+curl -X POST https://api.<your-host>/ask \
+  -H 'content-type: application/json' -d '{"question":"hello"}'
+```
+
+## Operations
+
+**Ship an update**
+
+```bash
+git push                                  # laptop
+git pull && docker compose up -d --build  # server
+docker image prune -f                     # occasionally, to free disk space
+```
+
+**Back up and restore the database**
+
+```bash
+docker compose exec -T db pg_dump -U postgres app > backup.sql
+docker compose exec -T db psql -U postgres app < backup.sql
+```
+
+Schedule the backup with `crontab -e`, copy backups off the server, and turn on automatic snapshots in Lightsail.
+
+**Useful commands**
+
+| Command | Purpose |
+|---------|---------|
+| `docker compose ps` | Service status |
+| `docker compose logs -f api` | Follow one service's logs |
+| `docker compose restart dashboard` | Restart one service |
+| `docker compose down` | Stop everything (data is kept) |
+| `free -h` | Memory and swap use |
+| `docker stats --no-stream` | Memory use per container |
+
+## Troubleshooting
+
+| Symptom | Likely cause | Fix |
+|---------|--------------|-----|
+| Site doesn't load | Ports 80/443 closed | Open them in the Lightsail firewall |
+| Caddy certificate errors | Hostname doesn't resolve to the server yet | Check DNS / the sslip.io hostname, then wait |
+| Build killed or frozen | Out of memory | Check `free -h` shows swap (step 3), or move to the 2 GB plan |
+| API can't reach the database | `DATABASE_URL` uses `localhost` | Use host `db` |
+| `/ask` returns 502 "Missing credentials" | No `OPENAI_API_KEY` in `.env` | Add it, then `docker compose up -d --force-recreate api` |
+| 401 from OpenAI with a valid key | Quotes around the value in `.env` | Write `KEY=value` with no quotes |
+| Change not showing | Old image still running | `git pull`, then `up -d --build` |
+
+## Security checklist
+
+- [ ] Only ports 22, 80 and 443 are open
+- [ ] No `ports:` on `db`, `api` or `dashboard` in `compose.prod.yaml`
+- [ ] `.env` exists only on the server, with `chmod 600`, and never in git
+- [ ] OpenAI key has a spending limit. The app has no login, so anyone with the URL can use it.
+- [ ] Strong, random database password
+- [ ] `sudo apt update && sudo apt upgrade` regularly
+- [ ] Backups and Lightsail snapshots enabled
+
+## Tear down
+
+Stopped instances are still billed. To delete everything:
+
+```bash
+aws lightsail delete-instance --instance-name my-ai-app
+aws lightsail release-static-ip --static-ip-name my-ai-app-ip
+aws lightsail delete-key-pair --key-pair-name my-ai-app-key
+```
+
+## License
+
+See [LICENSE](LICENSE).
