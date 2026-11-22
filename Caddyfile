@@ -1,7 +1,7 @@
-app.yourdomain.com {
+app.32-199-15-227.sslip.io {
     reverse_proxy dashboard:8501
 }
 
-api.yourdomain.com {
+api.32-199-15-227.sslip.io {
     reverse_proxy api:8000
 }
