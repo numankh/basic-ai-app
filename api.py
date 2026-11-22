@@ -1,23 +1,13 @@
 import os
 from contextlib import asynccontextmanager
 
+import openai
 import psycopg
-from fastapi import FastAPI, HTTPException
-from openai import OpenAI
+from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-
-_client = None
-
-
-def llm():
-    # Created on first use so the API still starts (and /health works) without a key
-    global _client
-    if _client is None:
-        _client = OpenAI()  # reads OPENAI_API_KEY from the environment
-    return _client
 
 
 def db():
@@ -48,14 +38,23 @@ def health():
 
 
 @app.post("/ask")
-def ask(body: Ask):
+def ask(body: Ask, x_openai_key: str | None = Header(default=None)):
+    # Each caller supplies their own OpenAI key. It is used for this request only:
+    # never stored, never logged, and there is no fallback to a server-side key.
+    if not x_openai_key:
+        raise HTTPException(status_code=401, detail="Missing OpenAI API key (X-OpenAI-Key header).")
+    client = openai.OpenAI(api_key=x_openai_key)
     try:
-        response = llm().chat.completions.create(
+        response = client.chat.completions.create(
             model=MODEL,
             messages=[{"role": "user", "content": body.question}],
         )
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"LLM error: {e}")
+    except openai.AuthenticationError:
+        raise HTTPException(status_code=401, detail="Invalid OpenAI API key.")
+    except openai.RateLimitError:
+        raise HTTPException(status_code=429, detail="OpenAI rate limit or quota exceeded for this key.")
+    except openai.OpenAIError as e:
+        raise HTTPException(status_code=502, detail=f"LLM error: {type(e).__name__}")
     answer = response.choices[0].message.content
     with db() as conn:
         conn.execute(

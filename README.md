@@ -21,14 +21,14 @@ Browser ─HTTPS─▶│ Caddy :443 ──app.*──▶ dashboard :8501 (Strea
 | **Dashboard** | `dashboard.py` | Streamlit UI. Calls the API at `API_URL` (`http://api:8000` inside Compose). |
 | **API** | `api.py` | FastAPI service. Endpoints: `GET /health`, `POST /ask`, `GET /history`. Interactive docs at `/docs`. |
 | **Database** | (`postgres:16` image) | Stores every question and answer in the `questions` table, which the API creates on startup. Data lives in the `pgdata` volume. |
-| **LLM** | external | OpenAI Chat Completions. The model is set by `OPENAI_MODEL` (default `gpt-4o-mini`). |
+| **LLM** | external | OpenAI Chat Completions, called with **the user's own API key**. The model is set by `OPENAI_MODEL` (default `gpt-4o-mini`). |
 
 Design notes:
 
 - **One image, two services.** The API and the dashboard are built from the same `Dockerfile`. The dashboard overrides the start command.
 - **Services find each other by name.** Inside the Compose network, containers reach each other by service name (`db`, `api`), so `DATABASE_URL` uses host `db`, not `localhost`.
 - **Only Caddy is exposed in production.** The API, dashboard and database have no published ports. The server firewall allows only 22, 80 and 443.
-- **The API starts without an LLM key.** The OpenAI client is created on first use. `/health` and `/history` work without a key, and `/ask` returns a 502 with the error message if the LLM call fails.
+- **Bring your own key.** Users enter their own OpenAI API key in the dashboard sidebar. The dashboard sends it to the API in an `X-OpenAI-Key` header, and the API uses it for that one request. The key is never stored or logged, and the server has **no** OpenAI key of its own, so nobody can spend the operator's credits. The key travels browser → Caddy over HTTPS, then dashboard → API over the private Docker network.
 - **Self-healing.** In production every service has `restart: unless-stopped`, so the stack comes back after a crash or a reboot. It won't come back if you stopped it manually with `docker compose stop`.
 - **Bounded logs.** Every production service rotates its container logs (3 × 10 MB) so they can't fill the disk.
 
@@ -37,7 +37,7 @@ Design notes:
 | Method | Path | Body | Response |
 |--------|------|------|----------|
 | GET | `/health` | none | `{"status": "ok"}` |
-| POST | `/ask` | `{"question": "..."}` | `{"answer": "..."}` |
+| POST | `/ask` | `{"question": "..."}` + header `X-OpenAI-Key: sk-...` | `{"answer": "..."}`; 401 if the key is missing or invalid, 429 if its quota is exceeded, 502 for other LLM errors |
 | GET | `/history` | none | `[{"question": "...", "answer": "..."}]` (latest 20) |
 
 ### Files
@@ -138,7 +138,6 @@ cp .env.example .env
 
 | Variable | Example | Notes |
 |----------|---------|-------|
-| `OPENAI_API_KEY` | `sk-...` | Required for `/ask`. Set a spending limit in the OpenAI console. |
 | `OPENAI_MODEL` | `gpt-4o-mini` | Any chat model. |
 | `POSTGRES_USER` | `postgres` | |
 | `POSTGRES_PASSWORD` | *(strong random)* | Use `openssl rand -hex 24` in production. |
@@ -153,7 +152,7 @@ Use one `KEY=value` per line with no spaces around `=`. Docker Compose strips su
 Requires Docker Desktop (or Docker Engine with Compose v2).
 
 ```bash
-cp .env.example .env        # then add your OPENAI_API_KEY
+cp .env.example .env        # no OpenAI key needed here: enter yours in the dashboard sidebar
 docker compose up --build
 ```
 
@@ -290,7 +289,7 @@ exit                      # log out and back in for the group change to apply
 # on the server (SSH back in after step 3)
 git clone https://github.com/<your-username>/basic-ai-app.git   # your fork, with your Caddyfile
 cd basic-ai-app
-cp .env.example .env && nano .env     # real API key + strong DB password
+cp .env.example .env && nano .env     # set a strong DB password (in POSTGRES_PASSWORD and DATABASE_URL)
 chmod 600 .env
 echo 'export COMPOSE_FILE=compose.prod.yaml' >> ~/.bashrc && source ~/.bashrc
 
@@ -305,8 +304,8 @@ Open `https://app.<your-host>` and you're done.
 
 ```bash
 curl https://api.<your-host>/health                     # {"status":"ok"}
-curl -X POST https://api.<your-host>/ask \
-  -H 'content-type: application/json' -d '{"question":"hello"}'
+curl -X POST https://api.<your-host>/ask -H 'content-type: application/json' \
+  -H 'X-OpenAI-Key: <your key>' -d '{"question":"hello"}'
 ```
 
 ## Operations
@@ -349,8 +348,9 @@ Schedule the backup with `crontab -e`, copy backups off the server, and turn on 
 | Caddy certificate errors | Hostname doesn't resolve to the server yet | Check DNS / the sslip.io hostname, then wait |
 | Build killed or frozen | Out of memory | Check `free -h` shows swap (step 3), or move to the 2 GB plan |
 | API can't reach the database | `DATABASE_URL` uses `localhost` | Use host `db` |
-| `/ask` returns 502 "Missing credentials" | No `OPENAI_API_KEY` in `.env` | Add it, then `docker compose up -d --force-recreate api` |
-| 401 from OpenAI | Wrong, revoked or out-of-credit key | Check the key in the OpenAI console, update `.env`, then `docker compose up -d --force-recreate api` |
+| "Ask" button greyed out | No key entered | Paste your OpenAI API key in the sidebar |
+| "Invalid OpenAI API key." | Wrong or revoked key | Check the key at platform.openai.com/api-keys |
+| "rate limit or quota exceeded" | The key's account is out of credit or rate-limited | Add credit or wait, in the OpenAI console |
 | Restore shows "already exists" / duplicate key errors | Dump made without `--clean --if-exists` | Re-dump with those flags, or restore into an empty database |
 | Change not showing | Old image still running | `git pull`, then `up -d --build` |
 
@@ -359,7 +359,8 @@ Schedule the backup with `crontab -e`, copy backups off the server, and turn on 
 - [ ] Only ports 22, 80 and 443 are open
 - [ ] No `ports:` on `db`, `api` or `dashboard` in `compose.prod.yaml`
 - [ ] `.env` exists only on the server, with `chmod 600`, and never in git
-- [ ] OpenAI key has a spending limit. The app has no login, so anyone with the URL can use it.
+- [ ] No OpenAI key on the server: users bring their own, so the app can't spend the operator's credits
+- [ ] `/history` is public: anyone who opens the dashboard sees the last 20 questions from all users, so don't ask anything sensitive
 - [ ] Strong, random database password
 - [ ] `sudo apt update && sudo apt upgrade` regularly
 - [ ] Backups and Lightsail snapshots enabled
