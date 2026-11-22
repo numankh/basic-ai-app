@@ -29,7 +29,8 @@ Design notes:
 - **Services find each other by name.** Inside the Compose network, containers reach each other by service name (`db`, `api`), so `DATABASE_URL` uses host `db`, not `localhost`.
 - **Only Caddy is exposed in production.** The API, dashboard and database have no published ports. The server firewall allows only 22, 80 and 443.
 - **The API starts without an LLM key.** The OpenAI client is created on first use. `/health` and `/history` work without a key, and `/ask` returns a 502 with the error message if the LLM call fails.
-- **Self-healing.** In production every service has `restart: unless-stopped`, so the stack comes back after a crash or a reboot.
+- **Self-healing.** In production every service has `restart: unless-stopped`, so the stack comes back after a crash or a reboot. It won't come back if you stopped it manually with `docker compose stop`.
+- **Bounded logs.** Every production service rotates its container logs (3 × 10 MB) so they can't fill the disk.
 
 ### API
 
@@ -51,7 +52,9 @@ Design notes:
 ├── Caddyfile           # HTTPS hostnames → services
 ├── .env.example        # config template (copy to .env, never commit .env)
 ├── .gitignore
-└── .dockerignore
+├── .dockerignore
+├── README.md
+└── LICENSE
 ```
 
 ## Database
@@ -102,10 +105,10 @@ Nothing is backed up automatically. Set up both of these:
 2. **Nightly `pg_dump`:** run `crontab -e` on the server and add
 
    ```cron
-   0 3 * * * cd ~/basic-ai-app && docker compose -f compose.prod.yaml exec -T db pg_dump -U postgres app | gzip > ~/backups/app-$(date +\%F).sql.gz
+   0 3 * * * cd ~/basic-ai-app && docker compose -f compose.prod.yaml exec -T db pg_dump --clean --if-exists -U postgres app | gzip > ~/backups/app-$(date +\%F).sql.gz
    ```
 
-   Run `mkdir ~/backups` first, and copy the files **off** the server regularly (for example to S3). The restore commands are under [Operations](#operations).
+   Run `mkdir ~/backups` first, and copy the files **off** the server regularly (for example to S3). To restore one: `gunzip -c ~/backups/app-YYYY-MM-DD.sql.gz | docker compose exec -T db psql -U postgres app`.
 
 ### Moving to a managed database
 
@@ -119,6 +122,8 @@ Nothing is backed up automatically. Set up both of these:
 No code changes are needed to switch:
 
 1. Create the managed Postgres database and allow connections from the instance.
+   - **Lightsail managed database:** create it in the same region, and the instance can reach it over the private network.
+   - **RDS:** first enable **VPC peering** (Lightsail → Account → Advanced) so the instance can reach the default VPC. Then allow port 5432 from the Lightsail CIDR (`172.26.0.0/16`) in the RDS security group. Don't make the RDS instance publicly accessible.
 2. `pg_dump` the current data and restore it into the new database with `psql`.
 3. Point `DATABASE_URL` in `.env` at the new endpoint.
 4. Remove the `db` service, its `depends_on` and the `pgdata` volume from `compose.prod.yaml`, then run `docker compose up -d`.
@@ -141,7 +146,7 @@ cp .env.example .env
 | `DATABASE_URL` | `postgresql://postgres:<password>@db:5432/app` | Must match the three values above. The host is `db`. |
 | `API_URL` | `http://api:8000` | How the dashboard reaches the API. |
 
-Write values **without quotes** (`KEY=abc`, not `KEY="abc"`).
+Use one `KEY=value` per line with no spaces around `=`. Docker Compose strips surrounding quotes, so `KEY="abc"` and `KEY=abc` are the same.
 
 ## Run locally
 
@@ -191,14 +196,14 @@ aws lightsail get-static-ip --static-ip-name my-ai-app-ip --query staticIp.ipAdd
 - Skip the cheaper **IPv6-only** plans. GitHub has no IPv6, so `git clone` and `git pull` fail. Docker Hub needs extra setup, and visitors without IPv6 can't open the site.
 - You can't shrink an instance later from a snapshot, because a snapshot can't restore onto a smaller disk (60 GB → 40 GB). To downsize, create a new instance, redeploy, copy the database with `pg_dump` (see [Operations](#operations)), then move the static IP across.
 
-### 2. Choose hostnames
+### 2. Fork the repo and choose hostnames
 
-Edit `Caddyfile` so the two hostnames resolve to your static IP:
+The committed `Caddyfile` contains this project's own hostnames, so you need your own copy. **Fork** this repo on GitHub, or create your own repo and push the code to it. Then edit `Caddyfile` in your copy so both hostnames resolve to **your** static IP:
 
 - **Your own domain:** add A records `app` and `api` pointing at the static IP, then use `app.yourdomain.com` and `api.yourdomain.com`.
 - **No domain:** use [sslip.io](https://sslip.io). For example, IP `1.2.3.4` becomes `app.1-2-3-4.sslip.io` and `api.1-2-3-4.sslip.io`. These resolve automatically, and Caddy can still get real certificates for them.
 
-Commit and push the change.
+Commit and push the change to your copy. Caddy requests certificates as soon as it starts, so the hostnames must already resolve to your server. Otherwise certificate requests fail and are retried.
 
 ### 3. Add swap and install Docker on the server
 
@@ -219,8 +224,8 @@ exit                      # log out and back in for the group change to apply
 ### 4. Deploy
 
 ```bash
-# on the server
-git clone https://github.com/numankh/basic-ai-app.git
+# on the server (SSH back in after step 3)
+git clone https://github.com/<your-username>/basic-ai-app.git   # your fork, with your Caddyfile
 cd basic-ai-app
 cp .env.example .env && nano .env     # real API key + strong DB password
 chmod 600 .env
@@ -254,9 +259,11 @@ docker image prune -f                     # occasionally, to free disk space
 **Back up and restore the database**
 
 ```bash
-docker compose exec -T db pg_dump -U postgres app > backup.sql
+docker compose exec -T db pg_dump --clean --if-exists -U postgres app > backup.sql
 docker compose exec -T db psql -U postgres app < backup.sql
 ```
+
+`--clean --if-exists` makes the dump drop and recreate the table before loading the rows. Without it, restoring into a running database fails with `relation "questions" already exists` and duplicate-key errors, because the API has already created the table, and no rows from the backup are loaded. The commands assume the default `POSTGRES_USER=postgres` and `POSTGRES_DB=app`; adjust `-U` and the database name if you changed them.
 
 Schedule the backup with `crontab -e`, copy backups off the server, and turn on automatic snapshots in Lightsail.
 
@@ -280,7 +287,8 @@ Schedule the backup with `crontab -e`, copy backups off the server, and turn on 
 | Build killed or frozen | Out of memory | Check `free -h` shows swap (step 3), or move to the 2 GB plan |
 | API can't reach the database | `DATABASE_URL` uses `localhost` | Use host `db` |
 | `/ask` returns 502 "Missing credentials" | No `OPENAI_API_KEY` in `.env` | Add it, then `docker compose up -d --force-recreate api` |
-| 401 from OpenAI with a valid key | Quotes around the value in `.env` | Write `KEY=value` with no quotes |
+| 401 from OpenAI | Wrong, revoked or out-of-credit key | Check the key in the OpenAI console, update `.env`, then `docker compose up -d --force-recreate api` |
+| Restore shows "already exists" / duplicate key errors | Dump made without `--clean --if-exists` | Re-dump with those flags, or restore into an empty database |
 | Change not showing | Old image still running | `git pull`, then `up -d --build` |
 
 ## Security checklist

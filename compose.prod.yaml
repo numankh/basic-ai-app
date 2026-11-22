@@ -1,3 +1,10 @@
+# Rotate container logs so they can't fill the disk
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   caddy:
     image: caddy:2
@@ -6,11 +13,13 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile
       - caddy_data:/data
     restart: unless-stopped
+    logging: *logging
 
   api:
     build: .
     env_file: .env
     restart: unless-stopped
+    logging: *logging
     depends_on:
       db: {condition: service_healthy}
 
@@ -19,6 +28,7 @@ services:
     command: ["streamlit", "run", "dashboard.py", "--server.address=0.0.0.0", "--server.port=8501"]
     env_file: .env
     restart: unless-stopped
+    logging: *logging
     depends_on: [api]
 
   db:
@@ -31,6 +41,7 @@ services:
       interval: 5s
       retries: 10
     restart: unless-stopped
+    logging: *logging
 
 volumes:
   pgdata:
