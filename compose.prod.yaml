@@ -16,7 +16,7 @@ services:
     logging: *logging
 
   api:
-    build: .
+    image: ${IMAGE:-ghcr.io/numankh/basic-ai-app}:${IMAGE_TAG:-latest}
     env_file: .env
     restart: unless-stopped
     logging: *logging
@@ -24,7 +24,7 @@ services:
       db: {condition: service_healthy}
 
   dashboard:
-    build: .
+    image: ${IMAGE:-ghcr.io/numankh/basic-ai-app}:${IMAGE_TAG:-latest}
     command: ["streamlit", "run", "dashboard.py", "--server.address=0.0.0.0", "--server.port=8501"]
     env_file: .env
     restart: unless-stopped

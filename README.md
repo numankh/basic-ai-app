@@ -293,7 +293,7 @@ cp .env.example .env && nano .env     # set a strong DB password (in POSTGRES_PA
 chmod 600 .env
 echo 'export COMPOSE_FILE=compose.prod.yaml' >> ~/.bashrc && source ~/.bashrc
 
-docker compose up -d --build
+docker compose pull && docker compose up -d   # downloads the prebuilt image from GHCR
 docker compose ps                     # all four services should be "Up"
 docker compose logs -f caddy          # watch for the certificate being issued
 ```
@@ -313,10 +313,29 @@ curl -X POST https://api.<your-host>/ask -H 'content-type: application/json' \
 **Ship an update**
 
 ```bash
-git push                                  # laptop
-git pull && docker compose up -d --build  # server
-docker image prune -f                     # occasionally, to free disk space
+git push        # laptop. GitHub builds the image, pushes it to GHCR and deploys it
 ```
+
+Watch progress in the repo's **Actions** tab. To deploy by hand instead, run `git pull && docker compose pull && docker compose up -d` on the server.
+
+**Roll back**
+
+```bash
+# on the server: redeploy an earlier commit's image
+IMAGE_TAG=<old-commit-sha> docker compose up -d
+```
+
+**One-time setup for automatic deploys**
+
+1. Make a key used only by GitHub: `ssh-keygen -t ed25519 -N "" -f gh_deploy_key` (laptop).
+2. Append `gh_deploy_key.pub` to `~/.ssh/authorized_keys` on the server.
+3. Repo Settings → Secrets and variables → Actions, add `SERVER_IP`, `SERVER_USER` (for example `ubuntu`) and `SSH_KEY` (contents of `gh_deploy_key`). Then delete the local key files.
+4. In the Lightsail **Networking** tab, allow SSH (port 22) from anywhere. GitHub's runner IPs change, so they can't be allow-listed.
+5. Repo Settings → Actions → General → Workflow permissions: **Read and write**.
+6. After the first run, make the package public (GitHub profile → Packages → `basic-ai-app` → Package settings), or on the server run `docker login ghcr.io` with a read-only token (`read:packages`).
+7. On a fork, the image is `ghcr.io/<your-username>/basic-ai-app`. Set `IMAGE=ghcr.io/<your-username>/basic-ai-app` in the server's `.env`, or edit the default in `compose.prod.yaml`.
+
+Note: `.env` stays on the server, and the image never contains it.
 
 **Back up and restore the database**
 
@@ -352,7 +371,7 @@ Schedule the backup with `crontab -e`, copy backups off the server, and turn on 
 | "Invalid OpenAI API key." | Wrong or revoked key | Check the key at platform.openai.com/api-keys |
 | "rate limit or quota exceeded" | The key's account is out of credit or rate-limited | Add credit or wait, in the OpenAI console |
 | Restore shows "already exists" / duplicate key errors | Dump made without `--clean --if-exists` | Re-dump with those flags, or restore into an empty database |
-| Change not showing | Old image still running | `git pull`, then `up -d --build` |
+| Change not showing | Old image still running | Check the Actions tab, then `docker compose pull && docker compose up -d` |
 
 ## Security checklist
 
@@ -382,8 +401,8 @@ Right now the server clones this repo and builds the images itself, and deploys 
 - [ ] **Move hostnames out of the `Caddyfile`.** Use Caddy environment placeholders (`{$APP_HOST}`, `{$API_HOST}`) set in `.env`, and pass them to the `caddy` service with `env_file: .env`. One repo then works for any server, and forking is no longer needed.
 - [ ] **Enable Dependabot.** Turn on version updates for `pip` (`requirements.txt`) and `docker` (base images), plus Dependabot security alerts.
 - [ ] **Enable secret-scanning push protection.** Repo Settings → Code security. It blocks pushes that contain API keys.
-- [ ] **Build images in GitHub Actions and push them to a registry.** Build on each push to `main` and push to GHCR (`ghcr.io/<owner>/basic-ai-app`), tagged with the commit SHA and `latest`. In `compose.prod.yaml`, replace `build: .` with `image:`. The server then only pulls images, so builds no longer need swap, and rolling back means deploying an earlier SHA tag.
-- [ ] **Deploy automatically from GitHub Actions.** After the build, SSH in to the server and run `docker compose pull && docker compose up -d`. Store the SSH key, host and user as GitHub Secrets. If the workflow ever needs AWS access, use OIDC rather than long-lived access keys.
+- [x] **Build images in GitHub Actions and push them to a registry.** Build on each push to `main` and push to GHCR (`ghcr.io/<owner>/basic-ai-app`), tagged with the commit SHA and `latest`. In `compose.prod.yaml`, replace `build: .` with `image:`. The server then only pulls images, so builds no longer need swap, and rolling back means deploying an earlier SHA tag.
+- [x] **Deploy automatically from GitHub Actions.** After the build, SSH in to the server and run `docker compose pull && docker compose up -d`. Store the SSH key, host and user as GitHub Secrets. If the workflow ever needs AWS access, use OIDC rather than long-lived access keys.
 - [ ] **Add CI checks.** Run lint (for example `ruff`) and tests on every push and pull request, and deploy only when they pass.
 - [ ] **Protect the `main` branch.** Require pull requests and passing CI checks before merging.
 - [ ] **Pin dependency versions.** Use a lock file or pinned `requirements.txt`, and pin image tags (for example `caddy:2.x.y`) so builds are reproducible. Dependabot keeps the pins up to date.
